@@ -1,6 +1,5 @@
 import warnings
 import os
-import json
 import re
 import pathlib
 from dotenv import load_dotenv
@@ -27,17 +26,6 @@ def _slugify(name: str) -> str:
     return slug
 
 
-def _extract_json(text: str) -> dict:
-    """ extract JSON from LLM response — strips markdown if present."""
-    text = text.strip()
-    text = re.sub(r"^```(?:json)?\s*\n?", "", text)
-    text = re.sub(r"\n?```\s*$", "", text)
-    text = text.strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1:
-        return json.loads(text)
-    return json.loads(text[start:end + 1])
 
 
 def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
@@ -50,16 +38,16 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
     """
     llm = init_llm(provider, model)
 
+    planner_llm   = llm.with_structured_output(Plan,      method="json_schema", strict=True)
+    architect_llm = llm.with_structured_output(TaskPlan,  method="json_schema", strict=True)
+
     def planner_agent(state: dict) -> dict:
         """
         Converts the user's prompt into a structured Plan.
         Also derives a unique app_name slug and project_dir for this run.
         """
         user_prompt = state["user_prompt"]
-        response = llm.invoke(planner_prompt(user_prompt))
-        raw = response.content if hasattr(response, "content") else str(response)
-        data = _extract_json(raw)
-        plan = Plan(**data)
+        plan: Plan = planner_llm.invoke(planner_prompt(user_prompt))
 
         base_slug = _slugify(plan.name)
 
@@ -84,10 +72,7 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
     def architect_agent(state: dict) -> dict:
         """Creates TaskPlan from the Plan."""
         plan: Plan = state["plan"]
-        response = llm.invoke(architect_prompt(plan=plan.model_dump_json()))
-        raw = response.content if hasattr(response, "content") else str(response)
-        data = _extract_json(raw)
-        task_plan = TaskPlan(**data)
+        task_plan: TaskPlan = architect_llm.invoke(architect_prompt(plan=plan.model_dump_json()))
         task_plan.plan = plan
         return {"task_plan": task_plan}
 

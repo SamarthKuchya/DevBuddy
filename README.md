@@ -14,9 +14,11 @@ Generated App Preview
 
 The system uses a **LangGraph StateGraph** to orchestrate three agents in sequence:
 
-1. **Planner Agent** — Converts your text prompt into a structured project plan (app name, tech stack, features, files to create)
-2. **Architect Agent** — Converts the plan into ordered implementation steps with full context and dependencies
+1. **Planner Agent** — Converts your text prompt into a structured `Plan` object (app name, tech stack, features, files to create)
+2. **Architect Agent** — Converts the plan into ordered `TaskPlan` implementation steps with full context and dependencies
 3. **Coder Agent** — A ReAct agent that iterates through each step and writes the actual code files using file I/O tools
+
+Both the Planner and Architect agents use **strict JSON schema output** (`response_format: json_schema` on Groq, native `format=` on Ollama) to guarantee well-formed Pydantic objects — no regex parsing or fallback heuristics.
 
 ```
 User Prompt → Planner → Architect → Coder (loop per step) → Generated App
@@ -143,7 +145,7 @@ app-builder/
 │   └── tools.py           # Sandboxed file I/O tools for the coder ReAct agent
 ├── frontend/
 │   ├── index.html         # Main UI — provider/model selector, prompt input, preview
-│   ├── script.js          # Status polling, live logs, download button logic
+│   ├── script.js          # Polling client — status updates, live logs, download button
 │   └── styles.css         # Dark theme styling
 └── generated_project/     # Output directory — one subfolder per generated app
 ```
@@ -185,11 +187,11 @@ app-builder/
 
 ## LLM Providers
 
-| Provider | Key Required | Model Discovery | Notes |
-|----------|-------------|-----------------|-------|
-| **Gemini** | `GEMINI_API_KEY` | Static list | Supports `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-1.5-pro` |
-| **Groq** | `GROQ_API_KEY` | Live from Groq API | Fast inference, free tier available |
-| **Ollama** | None | Live from local `/api/tags` | Fully local, requires Ollama running on `localhost:11434` |
+| Provider | Key Required | Model Discovery | Structured Output | Notes |
+|----------|-------------|-----------------|-------------------|-------|
+| **Gemini** | `GEMINI_API_KEY` | Static list | Via LangChain | Supports `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-1.5-pro` |
+| **Groq** | `GROQ_API_KEY` | Live from Groq API | `response_format: json_schema` (strict) | Fast inference, free tier available |
+| **Ollama** | None | Live from local `/api/tags` | Native `format=<schema>` | Fully local, requires Ollama running on `localhost:11434` |
 
 ---
 
@@ -199,6 +201,8 @@ app-builder/
 - Each run creates an isolated subfolder under `generated_project/` — previous generations are never overwritten
 - The `generated_project/` directory is gitignored by default
 - Ollama must be running locally before selecting it as a provider
+- The Planner and Architect agents enforce **strict JSON schema** at the API level — Groq uses `response_format: {type: "json_schema", json_schema: {strict: true}}` and Ollama uses its native `format=` parameter
+- The frontend polls `/status/{task_id}` every **5 seconds** with a **5-minute** hard timeout
 
 ---
 
