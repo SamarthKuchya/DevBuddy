@@ -10,6 +10,7 @@ from langgraph.graph import StateGraph
 from agent.tools import write_file, read_file, list_files, get_current_directory, run_cmd, init_project_root, set_project_root
 from agent.llm_providers import init_llm
 from langgraph.prebuilt import create_react_agent
+from langsmith import traceable
 
 warnings.filterwarnings("ignore")
 
@@ -17,6 +18,7 @@ load_dotenv()
 
 GENERATED_BASE = pathlib.Path.cwd() / "generated_project"
 
+@traceable(run_type="tool")
 def _slugify(name: str) -> str:
     """Convert an app name to a safe folder name, e.g. 'My Cool App!' → 'my-cool-app'."""
     slug = name.lower().strip()
@@ -27,7 +29,7 @@ def _slugify(name: str) -> str:
 
 
 
-
+@traceable(run_type="chain")
 def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
     """
     Build and return a compiled LangGraph agent using the specified provider + model.
@@ -41,6 +43,7 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
     planner_llm   = llm.with_structured_output(Plan,      method="json_schema", strict=True)
     architect_llm = llm.with_structured_output(TaskPlan,  method="json_schema", strict=True)
 
+    @traceable(run_type="chain")
     def planner_agent(state: dict) -> dict:
         """
         Converts the user's prompt into a structured Plan.
@@ -68,7 +71,8 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
             "app_name": plan.name,
             "project_dir": str(project_dir),
         }
-
+    
+    @traceable(run_type="chain")
     def architect_agent(state: dict) -> dict:
         """Creates TaskPlan from the Plan."""
         plan: Plan = state["plan"]
@@ -76,6 +80,7 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
         task_plan.plan = plan
         return {"task_plan": task_plan}
 
+    @traceable(run_type="chain")
     def coder_agent(state: dict) -> dict:
         """LangGraph tool-using coder agent that implements the task plan."""
         coder_state: CoderState = state.get("coder_state")
@@ -126,7 +131,7 @@ def build_agent(provider: str = "groq", model: str = "openai/gpt-oss-120b"):
     graph.set_entry_point("planner")
     return graph.compile()
 
-
+@traceable
 def run_agent(
     user_prompt: str,
     on_state_update,
