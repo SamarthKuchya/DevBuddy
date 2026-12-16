@@ -8,12 +8,32 @@ from uuid import UUID
 from langchain_core.callbacks import BaseCallbackHandler
 
 _VALUE_TAG_RE = re.compile(r"</?value#[^>]*>\s*")
+_SCHEMA_BLOCK_RE = re.compile(
+    r"\n\nIMPORTANT: Respond with ONLY a valid JSON object matching this JSON Schema.*$",
+    re.DOTALL,
+)
 
 
 def _clean_str(val: Any) -> Any:
     if isinstance(val, str):
-        return _VALUE_TAG_RE.sub("", val).strip()
+        cleaned = _VALUE_TAG_RE.sub("", val).strip()
+        cleaned = _SCHEMA_BLOCK_RE.sub("", cleaned).strip()
+        return cleaned
     return val
+
+
+def _summarize_instruction_prompt(text: str) -> str:
+    """Strip internal agent system/instruction boilerplate from trace inputs."""
+    if text.startswith("You are a planner agent"):
+        m = re.search(r"User prompt:\s*(.+?)(?:\n\nRespond with ONLY|$)", text, re.DOTALL)
+        return f"[Planner] {m.group(1).strip()}" if m else "[Planner]"
+    if text.startswith("You are an architect agent"):
+        m = re.search(r"Project Plan:\s*(\{.*?\})", text, re.DOTALL)
+        return f"[Architect] Plan: {m.group(1).strip()}" if m else "[Architect]"
+    if text.startswith("You are the Supervisor Agent"):
+        m = re.search(r"User request:\s*(.+?)\n", text)
+        return f"[Supervisor] {m.group(1).strip()}" if m else "[Supervisor]"
+    return text
 
 
 def _serialize_message(msg: Any, include_system: bool = False) -> Optional[dict]:
@@ -32,6 +52,8 @@ def _serialize_message(msg: Any, include_system: bool = False) -> Optional[dict]
     data["role"] = role
     content = _clean_str(getattr(msg, "content", ""))
     if content:
+        if role == "human":
+            content = _summarize_instruction_prompt(content)
         data["content"] = content
 
     tool_calls = getattr(msg, "tool_calls", None)

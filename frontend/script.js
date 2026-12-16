@@ -91,6 +91,11 @@ function renderTracesViewer(data) {
         delete bodyObj.seq;
         delete bodyObj.timestamp;
         delete bodyObj.event;
+        if (Array.isArray(bodyObj.messages)) {
+            bodyObj.messages = bodyObj.messages
+                .map(m => Array.isArray(m) ? m.filter(x => x && x.role !== 'system') : m)
+                .filter(m => m && (!Array.isArray(m) || m.length > 0) && m.role !== 'system');
+        }
         return `<details class="trace-card">
             <summary>
                 <span class="trace-seq">#${t.seq}</span>
