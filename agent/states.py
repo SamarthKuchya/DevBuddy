@@ -20,6 +20,11 @@ class TaskPlan(BaseModel):
     implementation_steps:list[ImplementationPlan]=Field(description="A list of implementation steps for the task")
     model_config=ConfigDict(extra="allow") # allows extra fields to be added to the model
 
+class CodingRequestCheck(BaseModel):
+    is_mini_app_request: bool = Field(
+        description="True only if the user is asking to build or code a mini app, web app, game, or UI tool."
+    )
+
 class CoderState(BaseModel):
     task_plan:TaskPlan=Field(description="The task plan to be implemented")
     current_step_idx:int=Field(0,description="The index of the current step to be implemented")

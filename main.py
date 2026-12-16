@@ -5,8 +5,8 @@ from agent.graph import run_agent
 
 def main():
     parser = argparse.ArgumentParser(description="Dev-Buddy: AI-powered app builder")
-    parser.add_argument("--provider", "-p", default="ollama", help="LLM provider: gemini | groq | ollama (default: ollama)")
-    parser.add_argument("--model", "-m", default="deepseek-v3.2:cloud", help="Model name for the chosen provider")
+    parser.add_argument("--provider", "-p", default="xkiro", help="LLM provider: xkiro | gemini | groq | ollama (default: xkiro)")
+    parser.add_argument("--model", "-m", default="qwen/qwen3.8-omni-flash:free", help="Model name for the chosen provider")
     args = parser.parse_args()
 
     try:
