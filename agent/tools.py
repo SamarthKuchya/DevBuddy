@@ -93,7 +93,13 @@ def list_files(directory: str = ".") -> str:
     p = safe_path_for_project(directory)
     if not p.is_dir():
         return f"Error: {p} is not a directory"
-    files = [str(f.relative_to(root)) for f in p.rglob("*") if f.is_file()]
+    files = [
+        str(f.relative_to(root))
+        for f in p.rglob("*")
+        if f.is_file()
+        and f.name not in ("tasks.json", "supervisor.log")
+        and "traces" not in f.relative_to(root).parts
+    ]
     return "\n".join(files) if files else "No files found"
 
 

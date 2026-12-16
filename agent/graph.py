@@ -8,12 +8,13 @@ from agent.prompts import *
 from agent.states import *
 from langgraph.constants import END
 from langgraph.graph import StateGraph
-from agent.tools import write_file, read_file, list_files, get_current_directory, run_cmd, set_project_root, clean_relative_path
+from agent.tools import write_file, read_file, clean_relative_path, clean_file_content, set_project_root
 from agent.llm_providers import init_llm
-from agent.structured import invoke_structured
+from agent.structured import invoke_structured, _message_text
 from agent.tracer import ProjectTraceCallbackHandler
 from agent.harness import (
     write_tasks_json,
+    load_tasks_json,
     update_task_status,
     mark_supervisor_verified,
     validate_plan,
@@ -25,15 +26,10 @@ from agent.supervisor_tools import (
     clear_supervisor_logs,
     get_supervisor_logs,
     append_supervisor_log,
-    supervisor_read_tasks,
     supervisor_update_task,
-    supervisor_sanitize_file,
     supervisor_run_checks,
-    supervisor_run_python_fix,
-    supervisor_log,
     supervisor_finalize,
 )
-from langgraph.prebuilt import create_react_agent
 from langsmith import traceable
 
 warnings.filterwarnings("ignore")
@@ -96,6 +92,8 @@ def build_agent(
         user_prompt = state["user_prompt"]
         prompt_text = planner_prompt(user_prompt)
         plan: Plan = invoke_structured(llm, Plan, prompt_text)
+        if not plan.is_mini_app_request:
+            raise ValueError("Please ask me to code only")
         plan_issues = validate_plan(plan)
         if plan_issues:
             plan = invoke_structured(
@@ -147,7 +145,7 @@ def build_agent(
 
     @traceable(run_type="chain")
     def coder_agent(state: dict) -> dict:
-        """LangGraph tool-using coder agent with per-task checker and session autofix."""
+        """Direct single-call coder agent with per-task checker and session autofix."""
         coder_state: CoderState = state.get("coder_state")
         if coder_state is None:
             coder_state = CoderState(task_plan=state["task_plan"], current_step_idx=0)
@@ -160,10 +158,14 @@ def build_agent(
         current_task = steps[coder_state.current_step_idx]
         target_path = clean_relative_path(current_task.file_path)
         task_id = getattr(current_task, "task_id", coder_state.current_step_idx + 1)
-
-        coder_tools = [write_file, read_file, list_files, get_current_directory, run_cmd]
-        react_agent = create_react_agent(llm, coder_tools)
         system_prompt = coder_prompt()
+
+        # Gather already-written sibling files locally (0 tokens for tool discovery)
+        sibling_context_parts = []
+        for f in sorted(project_dir.iterdir()):
+            if f.is_file() and f.name not in ("tasks.json", "supervisor.log", target_path):
+                sibling_context_parts.append(f"--- {f.name} ---\n{f.read_text(encoding='utf-8', errors='replace')}")
+        sibling_context = "\n\n".join(sibling_context_parts)
 
         max_attempts = 3
         last_error: str | None = None
@@ -171,35 +173,32 @@ def build_agent(
 
         for attempt in range(1, max_attempts + 1):
             update_task_status(project_dir, task_id, "in_progress", attempts=attempt, error=last_error)
-            existing_content = ""
-            try:
-                existing_content = read_file.run(target_path)
-            except Exception:
-                existing_content = ""
+            existing_content = read_file.run(target_path) if (project_dir / target_path).is_file() else ""
 
             error_section = ""
             if last_error:
                 error_section = (
-                    f"\n\n=== AUTOFIX REQUIRED (Attempt {attempt}/{max_attempts}) ===\n"
-                    f"The previous attempt failed with:\n{last_error}\n"
-                    f"Fix this issue completely and write a valid '{target_path}' using write_file(path='{target_path}', content=...).\n"
+                    f"\n=== AUTOFIX REQUIRED (Attempt {attempt}/{max_attempts}) ===\n"
+                    f"Previous attempt failed with: {last_error}\n"
+                    f"Fix this completely.\n"
                 )
 
             user_prompt = (
+                f"Target file: {target_path}\n"
                 f"Task: {current_task.task_description}\n"
-                f"File to write: {target_path}\n"
-                f"Existing file content (empty if new file):\n{existing_content}\n"
-                f"{error_section}\n"
-                f"Implement the task fully and save the result using write_file."
+                + (f"\nExisting project files:\n{sibling_context}\n" if sibling_context else "")
+                + (f"\nCurrent content of {target_path}:\n{existing_content}\n" if existing_content else "")
+                + f"{error_section}\nOutput ONLY the complete raw code for {target_path}."
             )
 
             try:
-                react_agent.invoke({
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user",   "content": user_prompt},
-                    ]
-                })
+                raw_resp = llm.invoke([
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user",   "content": user_prompt},
+                ])
+                code = clean_file_content(_message_text(raw_resp))
+                write_file.run({"path": target_path, "content": code})
+
                 issues = check_written_file(project_dir, target_path)
                 if not issues:
                     update_task_status(project_dir, task_id, "completed", attempts=attempt, error=None)
@@ -229,8 +228,8 @@ def build_agent(
     @traceable(run_type="chain")
     def supervisor_agent(state: dict) -> dict:
         """
-        Tool-using Supervisor agent: ALWAYS inspects tasks.json and reads all generated
-        HTML/CSS/JS files to check layout, logic, and cross-file consistency before presenting.
+        Single-call Supervisor agent: loads tasks.json and all generated files locally,
+        performs 1 structured review, applies any fixes with its Python tools, and logs to supervisor.log.
         """
         project_dir = pathlib.Path(state["project_dir"])
         user_prompt = state.get("user_prompt", "")
@@ -239,58 +238,44 @@ def build_agent(
         clear_supervisor_logs()
 
         all_ok, failed_items = verify_all_tasks(project_dir)
+        tasks_data = load_tasks_json(project_dir)
 
-        # Run Supervisor ReAct agent with its own Python tools to review & fix all code
-        sup_tools = [
-            supervisor_read_tasks,
-            supervisor_sanitize_file,
-            supervisor_run_checks,
-            supervisor_run_python_fix,
-            supervisor_update_task,
-            supervisor_log,
-            supervisor_finalize,
-            read_file,
-            write_file,
-        ]
-        sup_agent = create_react_agent(llm, sup_tools)
-        sup_system = (
-            "You are the Supervisor Agent. Before the app is presented to the user, you MUST "
-            "inspect tasks.json and read ALL generated files (index.html, style.css, script.js, etc.) "
-            "to verify that the app is visually, structurally, and functionally correct.\n"
-            "Workflow:\n"
-            "1. Call supervisor_read_tasks() to see all tasks.\n"
-            "2. Call read_file(path) on EVERY file in the project (index.html, style.css, script.js).\n"
-            "3. Carefully review:\n"
-            "   - UI & Grid Layout: Check that buttons/elements are in the right order and rows "
-            "(for example, in a 4-column calculator grid, operators and digits must align properly "
-            "without shifting rows or leaving awkward blank cells).\n"
-            "   - Cross-file wiring: Verify every ID/class used in script.js and style.css exists in index.html.\n"
-            "   - Functionality: Verify event handlers, edge cases, and user prompt requirements work.\n"
-            "4. If you find ANY bug, layout misalignment, or artifact, fix the file directly using "
-            "write_file(path, full_corrected_content) or supervisor_sanitize_file(path) / supervisor_run_python_fix(...), "
-            "and log what you fixed using supervisor_log(...).\n"
-            "5. Call supervisor_run_checks() at the end to verify everything passes, then call supervisor_finalize(...)."
+        files_bundle = []
+        for f in sorted(project_dir.iterdir()):
+            if f.is_file() and f.name not in ("tasks.json", "supervisor.log"):
+                files_bundle.append(f"=== {f.name} ===\n{f.read_text(encoding='utf-8', errors='replace')}")
+
+        review_prompt = (
+            "You are the Supervisor Agent. Review ALL generated files below for layout, cross-file wiring, and logic.\n"
+            "- Check UI/grid layout (e.g. calculator buttons aligned in rows, no shifted numbers or awkward blank cells).\n"
+            "- Check every ID/class in JS and CSS exists in index.html.\n"
+            "- Check the app satisfies the user request.\n"
+            "If everything is good, set approved=true and fixes=[].\n"
+            "If any file needs a fix, set approved=false and include the complete corrected_content in fixes.\n\n"
+            f"User request: {user_prompt}\n"
+            f"Automated check status: {'PASS' if all_ok else failed_items}\n\n"
+            + "\n\n".join(files_bundle)
         )
-        sup_user = (
-            f"Original user request: {user_prompt}\n"
-            f"Supervisor Round {supervisor_round}.\n"
-            f"Initial automated check status: {'PASS' if all_ok else f'FAILED: {failed_items}'}\n\n"
-            "Read all generated files now, verify layout and logic, fix any issues, and log your review."
-        )
+
         try:
-            sup_agent.invoke({
-                "messages": [
-                    {"role": "system", "content": sup_system},
-                    {"role": "user",   "content": sup_user},
-                ]
-            })
+            review: SupervisorReview = invoke_structured(llm, SupervisorReview, review_prompt)
+            append_supervisor_log(f"Review: {review.summary}")
+            for fix in review.fixes:
+                fpath = clean_relative_path(fix.file_path)
+                if fpath:
+                    write_file.run({"path": fpath, "content": fix.corrected_content})
+                    append_supervisor_log(f"Applied Supervisor fix to '{fpath}'")
+                    for t in tasks_data.get("tasks", []):
+                        if t.get("file_path") == fpath:
+                            supervisor_update_task.run({"task_id": t["id"], "status": "completed", "error": ""})
         except Exception as exc:
-            append_supervisor_log(f"Supervisor tool loop error: {exc}")
+            append_supervisor_log(f"Supervisor review error: {exc}")
 
-        # Re-verify after Supervisor's Python tool fixes
+        # Run Python harness check after fixes
+        supervisor_run_checks.run({"file_path": ""})
         all_ok, failed_items = verify_all_tasks(project_dir)
         if all_ok:
-            mark_supervisor_verified(project_dir, True)
+            supervisor_finalize.run({"verified": True, "summary": "All tasks verified."})
             return {
                 "status": "DONE",
                 "supervisor_ok": True,
@@ -375,18 +360,6 @@ def run_agent(
     """
     import uuid
     tracer = ProjectTraceCallbackHandler()
-    llm = init_llm(provider, model)
-    intent_prompt = (
-        "Determine if the user's input is a request to build or code a mini app, web application, "
-        "game, dashboard, or software tool (including short app names like 'calculator', 'todo list', 'snake game').\n"
-        "Return is_mini_app_request=true ONLY for app/coding requests. Return false for general questions, "
-        "chat, trivia, explanations, essays, or anything unrelated to coding a mini app.\n\n"
-        f"User input: {user_prompt}"
-    )
-    intent: CodingRequestCheck = invoke_structured(llm, CodingRequestCheck, intent_prompt)
-    if not intent.is_mini_app_request:
-        raise ValueError("Please ask me to code only")
-
     compiled_agent = build_agent(provider, model, tracer=tracer)
     thread = {
         "configurable": {"thread_id": str(uuid.uuid4())},
